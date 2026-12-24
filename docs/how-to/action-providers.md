@@ -230,7 +230,20 @@ For BYOK the provider writes a droid `customModels` entry into a settings file p
 
 **Inside a Mandible zone** the default is `byok: 'gateway'`: droid talks to the platform model gateway with the zone's metered key (`OPENAI_BASE_URL` / `OPENAI_API_KEY`), and the model name resolves to the zone's gateway model group exactly as `withLLM` does. Every droid call is metered, and the tenant's provider keys never enter the zone. Pass `byok: false` to use Factory-hosted models instead.
 
-**Egress.** BYOK runs are air-gapped by default (`FACTORY_AIRGAP_ENABLED=1`): droid makes no calls to `api.factory.ai` or `telemetry.factory.ai`, and the model endpoint is its only network destination. Set `airgap: false` to allow them. Self-update is always disabled for colony runs.
+**Egress.** BYOK runs are air-gapped by default (`FACTORY_AIRGAP_ENABLED=1`): droid makes no calls to `api.factory.ai` or `telemetry.factory.ai`, and its only network destinations are the model endpoint and, when telemetry is on, your collector. Set `airgap: false` to allow them. Self-update is always disabled for colony runs.
+
+**Telemetry.** When a collector endpoint resolves, droid exports OpenTelemetry GenAI spans and metrics to it, with `mandible.run_id`, `mandible.agent_id`, `mandible.zone_id`, `mandible.colony` and `mandible.mode=exec` on their resource (mandible-cloud ADR-023). The endpoint is `telemetry.endpoint`, else `MANDIBLE_OTEL_ENDPOINT`, else the kOhn0s agent sandbox's `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, so colonies on a kOhn0s cluster need no configuration. The run ID comes from the trigger's `payload.run_id`. Signals the run deposits gain `droid_session_id` (and `run_id`), so the signal server's decision records join droid's spans on `session.id`. Message content is off unless `telemetry.logMessageContent` or `MANDIBLE_OTEL_LOG_MESSAGE_CONTENT=true`. Pass `telemetry: false` to turn it off.
+
+```ts
+withDroid({
+  prompt,
+  telemetry: {
+    endpoint: 'http://collector:4318',   // OTLP/HTTP base URL
+    logMessageContent: true,             // prompts and tool I/O as span content
+    runId: (signal) => signal.payload.run_id,
+  },
+});
+```
 
 ### Droid result
 
