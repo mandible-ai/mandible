@@ -220,6 +220,46 @@ export interface DroidConfig<T = Record<string, unknown>> {
 
   /** Observability hook — parsed stream-json events as they arrive. */
   onMessage?: (message: DroidMessage) => void;
+
+  /**
+   * OpenTelemetry export from the droid subprocess, under the Mandible
+   * correlation contract: GenAI-convention spans and metrics whose resource
+   * carries mandible.run_id, mandible.agent_id, mandible.zone_id,
+   * mandible.colony and mandible.mode, so they join the signal server's
+   * decision records. On whenever a collector endpoint resolves; `false`
+   * turns the export off. Either way, signals the run deposits carry
+   * run_id and droid_session_id.
+   */
+  telemetry?: DroidTelemetryConfig | false;
+}
+
+export interface DroidTelemetryConfig {
+  /**
+   * OTLP/HTTP base URL; droid posts to /v1/traces and /v1/metrics under it.
+   * Default: MANDIBLE_OTEL_ENDPOINT, else the agent sandbox's
+   * OTEL_EXPORTER_OTLP_TRACES_ENDPOINT without its /v1/traces path.
+   */
+  endpoint?: string;
+
+  /**
+   * Export prompts, responses and tool input/output as span content
+   * (OTEL_LOG_MESSAGE_CONTENT). Sensitive. Default: true only when
+   * MANDIBLE_OTEL_LOG_MESSAGE_CONTENT is 'true'.
+   */
+  logMessageContent?: boolean;
+
+  /** Metric flush interval in ms. Default: 15_000. */
+  metricExportIntervalMs?: number;
+
+  /** The run that owns the work. Default: the trigger's payload.run_id. */
+  runId?: string | ((signal: Signal<any>) => string | undefined);
+
+  /**
+   * Droid session this exec is a child of (DROID_PARENT_SESSION_ID).
+   * Default: the trigger's payload.droid_session_id, i.e. the session of
+   * the droid run that deposited the signal.
+   */
+  parentSessionId?: string | ((signal: Signal<any>) => string | undefined);
 }
 
 // ----------------------------------------------------------
@@ -355,6 +395,7 @@ export function withDroid<T = Record<string, unknown>>(
     autoWithdraw = true,
     onOutput,
     onMessage,
+    telemetry: telemetryConfig,
   } = config;
 
   return async (signal: Signal<T>, ctx: ActionContext) => {
@@ -391,8 +432,14 @@ export function withDroid<T = Record<string, unknown>>(
       ];
     }
 
+    const runId = fromSignal(
+      telemetryConfig ? telemetryConfig.runId : undefined, signal, 'run_id');
+    const telemetryEnv = resolveTelemetryEnv(
+      telemetryConfig, signal, ctx.colony, runId, sessionId);
+
     const processEnv: Record<string, string> = {
       ...process.env as Record<string, string>,
+      ...telemetryEnv,
       FACTORY_DROID_AUTO_UPDATE_ENABLED: '0',  // never self-update mid-colony
       ...(airgap ? { FACTORY_AIRGAP_ENABLED: '1' } : {}),
       ...(apiKey ? { FACTORY_API_KEY: apiKey } : {}),
@@ -441,17 +488,20 @@ export function withDroid<T = Record<string, unknown>>(
         : `droid ended: ${result.stopReason} (exit ${result.exitCode}, ${result.durationMs}ms)${result.errors.length ? ` — ${result.errors[0]}` : ''}`
     );
 
+    const correlate = (payload: Record<string, unknown>) =>
+      withCorrelation(payload, runId, result.sessionId);
+
     if (output) {
       const deposits = resolveOutput(output, result, signal);
       for (const deposit of deposits) {
-        await ctx.deposit(deposit.type, deposit.payload ?? (result as any), {
+        await ctx.deposit(deposit.type, correlate(deposit.payload ?? (result as any)), {
           causedBy: [signal.id],
           tags: deposit.tags,
           ttl: deposit.ttl,
         });
       }
     } else {
-      await ctx.deposit('droid:completed', result as any, {
+      await ctx.deposit('droid:completed', correlate(result as any), {
         causedBy: [signal.id],
       });
     }
@@ -460,6 +510,113 @@ export function withDroid<T = Record<string, unknown>>(
       await ctx.withdraw(signal.id);
     }
   };
+}
+
+// ----------------------------------------------------------
+// Telemetry correlation
+// ----------------------------------------------------------
+
+const MANDIBLE_RESOURCE_PREFIX = 'mandible.';
+
+/** The option's value if set, else the trigger payload's string under `key`. */
+function fromSignal(
+  option: string | ((signal: Signal<any>) => string | undefined) | undefined,
+  signal: Signal<any>,
+  key: string,
+): string | undefined {
+  if (typeof option === 'function') return option(signal) || undefined;
+  if (option !== undefined) return option || undefined;
+  const value = (signal.payload as Record<string, unknown> | undefined)?.[key];
+  return typeof value === 'string' && value ? value : undefined;
+}
+
+function resolveTelemetryEnv(
+  config: DroidTelemetryConfig | false | undefined,
+  signal: Signal<any>,
+  colony: string,
+  runId: string | undefined,
+  sessionId: string | undefined,
+): Record<string, string> | undefined {
+  if (config === false) return undefined;
+  const endpoint = config?.endpoint ?? defaultTelemetryEndpoint();
+  if (!endpoint) return undefined;
+
+  const zoneId = process.env.MANDIBLE_ZONE_ID || undefined;
+  // Same fallback order as the signal server's decision records.
+  const agentId = process.env.MANDIBLE_AGENT_ID
+    || process.env.MANDIBLE_SPIFFE_ID
+    || (zoneId ? `zone/${zoneId}` : undefined);
+
+  const ours: Array<[string, string | undefined]> = [
+    ['mandible.run_id', runId],
+    ['mandible.agent_id', agentId],
+    ['mandible.zone_id', zoneId],
+    ['mandible.colony', colony || undefined],
+    ['mandible.mode', 'exec'],
+  ];
+  const resourceAttributes = [
+    ...inheritedResourceAttributes(),
+    ...ours.filter((pair): pair is [string, string] => pair[1] !== undefined)
+      .map(([key, value]) => `${key}=${encodeResourceValue(value)}`),
+  ].join(',');
+
+  const logContent = config?.logMessageContent
+    ?? process.env.MANDIBLE_OTEL_LOG_MESSAGE_CONTENT === 'true';
+  const parentSessionId = fromSignal(config?.parentSessionId, signal, 'droid_session_id');
+
+  const env: Record<string, string> = {
+    OTEL_TELEMETRY_ENDPOINT: endpoint,
+    OTEL_TELEMETRY_FORMAT: 'genai',
+    OTEL_LOG_MESSAGE_CONTENT: logContent ? 'true' : 'false',
+    OTEL_METRIC_EXPORT_INTERVAL: String(config?.metricExportIntervalMs ?? 15_000),
+    OTEL_RESOURCE_ATTRIBUTES: resourceAttributes,
+  };
+  // A resumed session is not its own child.
+  if (parentSessionId && parentSessionId !== sessionId) {
+    env.DROID_PARENT_SESSION_ID = parentSessionId;
+  }
+  return env;
+}
+
+function defaultTelemetryEndpoint(): string | undefined {
+  const explicit = process.env.MANDIBLE_OTEL_ENDPOINT?.trim();
+  if (explicit) return explicit;
+  const traces = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT?.trim();
+  if (!traces) return undefined;
+  return traces.replace(/\/v1\/traces\/?$/, '') || undefined;
+}
+
+/**
+ * The pairs already in OTEL_RESOURCE_ATTRIBUTES (in an agent sandbox, the
+ * platform's k8s.pod.* identity), less any mandible.* pair, which this run
+ * sets itself.
+ */
+function inheritedResourceAttributes(): string[] {
+  return (process.env.OTEL_RESOURCE_ATTRIBUTES ?? '')
+    .split(',')
+    .map((pair) => pair.trim())
+    .filter((pair) => pair.includes('=') && !pair.startsWith(MANDIBLE_RESOURCE_PREFIX));
+}
+
+/** Percent-encodes only what would break OTEL_RESOURCE_ATTRIBUTES parsing. */
+function encodeResourceValue(value: string): string {
+  return value.replace(/[%,=;"\\\s]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+}
+
+/**
+ * Adds the run and droid session to a deposit's payload, so the signal
+ * server's decision record for it carries mandible.droid_session_id. Keys
+ * the payload already has are left alone.
+ */
+function withCorrelation(
+  payload: Record<string, unknown>,
+  runId: string | undefined,
+  sessionId: string | undefined,
+): Record<string, unknown> {
+  const out = { ...payload };
+  if (runId && out.run_id === undefined) out.run_id = runId;
+  if (sessionId && out.droid_session_id === undefined) out.droid_session_id = sessionId;
+  return out;
 }
 
 // ----------------------------------------------------------

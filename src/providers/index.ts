@@ -89,6 +89,7 @@ export type {
   DroidUsage,
   DroidAutonomy,
   DroidByokModel,
+  DroidTelemetryConfig,
   DroidByokProvider,
   DroidStopReason,
 } from './droid.js';

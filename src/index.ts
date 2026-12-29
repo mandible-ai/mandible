@@ -194,5 +194,5 @@ export type {
 } from './providers/types.js';
 
 export type { OpenCodeConfig, OpenCodeResult } from './providers/opencode.js';
-export type { DroidConfig, DroidResult, DroidByokModel, DroidAutonomy } from './providers/droid.js';
+export type { DroidConfig, DroidResult, DroidByokModel, DroidAutonomy, DroidTelemetryConfig } from './providers/droid.js';
 export type { OpenHandsConfig, OpenHandsResult, OpenHandsEvent, OpenHandsErrorCode } from './providers/openhands.js';
