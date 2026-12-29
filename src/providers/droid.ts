@@ -22,10 +22,11 @@
 //      Mandible zone the default is `byok: 'gateway'`: droid talks
 //      to the platform model gateway with the zone's metered key,
 //      no Factory key is needed, and every call is metered.
-//   3. Egress. With BYOK, droid needs nothing from Factory, so the
-//      run is air-gapped by default (FACTORY_AIRGAP_ENABLED=1): no
-//      calls to api.factory.ai or telemetry.factory.ai, and the only
-//      network destination is the model endpoint.
+//   3. Egress. With BYOK, droid needs no Factory key, but a standard
+//      droid build still reports usage to Factory. `airgap: true`
+//      (FACTORY_AIRGAP_ENABLED=1) stops every call to Factory's
+//      services; it needs Factory's airgap distribution of droid, and
+//      a standard build refuses to start with it. Off by default.
 //
 // Prerequisites:
 //   npm install -g @factory/cli     # provides the `droid` binary
@@ -146,7 +147,8 @@ export interface DroidConfig<T = Record<string, unknown>> {
 
   /**
    * Block all calls to Factory's own services (FACTORY_AIRGAP_ENABLED).
-   * Only valid with BYOK. Default: true with BYOK, false otherwise.
+   * Only valid with BYOK, and only on Factory's airgap distribution of
+   * droid: a standard build refuses to start with it. Default: false.
    */
   airgap?: boolean;
 
@@ -414,7 +416,7 @@ export function withDroid<T = Record<string, unknown>>(
       : sessionIdConfig;
 
     const byok = resolveByok(byokConfig, resolvedModel);
-    const airgap = airgapConfig ?? byok !== undefined;
+    const airgap = airgapConfig ?? false;
     if (airgap && !byok) {
       throw new Error(
         'withDroid: `airgap` blocks Factory-hosted models; configure `byok` ' +
