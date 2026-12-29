@@ -559,7 +559,7 @@ describe('withDroid', () => {
       process.env.MANDIBLE_SPIFFE_ID = SPIFFE;
     }
 
-    it('sets no telemetry and leaves deposits alone when no collector resolves', async () => {
+    it('sets no telemetry when no collector resolves, and still echoes the run and session on deposits', async () => {
       const ctx = makeContext();
       await withDroid({ prompt: 'x', output: (r: any) => ({ type: 'done', payload: { text: r.text } }) })(
         makeSignal({ payload: { run_id: 'run-7' } as any }), ctx);
@@ -567,7 +567,7 @@ describe('withDroid', () => {
       const env = lastSpawn().options.env;
       expect(env.OTEL_TELEMETRY_ENDPOINT).toBeUndefined();
       expect(env.OTEL_TELEMETRY_FORMAT).toBeUndefined();
-      expect(ctx.deposits[0].payload).toEqual({ text: 'Looks fine.' });
+      expect(ctx.deposits[0].payload).toEqual({ text: 'Looks fine.', run_id: 'run-7', droid_session_id: 'sess_abc' });
     });
 
     it('in an agent sandbox, exports GenAI telemetry to the sandbox collector with the contract keys', async () => {
@@ -656,13 +656,13 @@ describe('withDroid', () => {
       expect(env.OTEL_RESOURCE_ATTRIBUTES).not.toContain('mandible.run_id');
     });
 
-    it('stays off with telemetry: false, even in a sandbox', async () => {
+    it('exports nothing with telemetry: false, even in a sandbox, and still echoes on deposits', async () => {
       inSandbox();
       const ctx = makeContext();
       await withDroid({ prompt: 'x', telemetry: false })(makeSignal({ payload: { run_id: 'run-7' } as any }), ctx);
 
       expect(lastSpawn().options.env.OTEL_TELEMETRY_ENDPOINT).toBeUndefined();
-      expect(ctx.deposits[0].payload.droid_session_id).toBeUndefined();
+      expect(ctx.deposits[0].payload).toMatchObject({ run_id: 'run-7', droid_session_id: 'sess_abc' });
     });
   });
 });

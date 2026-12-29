@@ -225,7 +225,8 @@ export interface DroidConfig<T = Record<string, unknown>> {
    * carries mandible.run_id, mandible.agent_id, mandible.zone_id,
    * mandible.colony and mandible.mode, so they join the signal server's
    * decision records. On whenever a collector endpoint resolves; `false`
-   * turns it off.
+   * turns the export off. Either way, signals the run deposits carry
+   * run_id and droid_session_id.
    */
   telemetry?: DroidTelemetryConfig | false;
 }
@@ -429,11 +430,14 @@ export function withDroid<T = Record<string, unknown>>(
       ];
     }
 
-    const telemetry = resolveTelemetry(telemetryConfig, signal, ctx.colony, sessionId);
+    const runId = fromSignal(
+      telemetryConfig ? telemetryConfig.runId : undefined, signal, 'run_id');
+    const telemetryEnv = resolveTelemetryEnv(
+      telemetryConfig, signal, ctx.colony, runId, sessionId);
 
     const processEnv: Record<string, string> = {
       ...process.env as Record<string, string>,
-      ...telemetry?.env,
+      ...telemetryEnv,
       FACTORY_DROID_AUTO_UPDATE_ENABLED: '0',  // never self-update mid-colony
       ...(airgap ? { FACTORY_AIRGAP_ENABLED: '1' } : {}),
       ...(apiKey ? { FACTORY_API_KEY: apiKey } : {}),
@@ -482,9 +486,8 @@ export function withDroid<T = Record<string, unknown>>(
         : `droid ended: ${result.stopReason} (exit ${result.exitCode}, ${result.durationMs}ms)${result.errors.length ? ` — ${result.errors[0]}` : ''}`
     );
 
-    const correlate = (payload: Record<string, unknown>) => telemetry
-      ? withCorrelation(payload, telemetry.runId, result.sessionId)
-      : payload;
+    const correlate = (payload: Record<string, unknown>) =>
+      withCorrelation(payload, runId, result.sessionId);
 
     if (output) {
       const deposits = resolveOutput(output, result, signal);
@@ -511,34 +514,31 @@ export function withDroid<T = Record<string, unknown>>(
 // Telemetry correlation
 // ----------------------------------------------------------
 
-interface ResolvedTelemetry {
-  env: Record<string, string>;
-  runId?: string;
-}
-
 const MANDIBLE_RESOURCE_PREFIX = 'mandible.';
 
-function resolveTelemetry(
+/** The option's value if set, else the trigger payload's string under `key`. */
+function fromSignal(
+  option: string | ((signal: Signal<any>) => string | undefined) | undefined,
+  signal: Signal<any>,
+  key: string,
+): string | undefined {
+  if (typeof option === 'function') return option(signal) || undefined;
+  if (option !== undefined) return option || undefined;
+  const value = (signal.payload as Record<string, unknown> | undefined)?.[key];
+  return typeof value === 'string' && value ? value : undefined;
+}
+
+function resolveTelemetryEnv(
   config: DroidTelemetryConfig | false | undefined,
   signal: Signal<any>,
   colony: string,
+  runId: string | undefined,
   sessionId: string | undefined,
-): ResolvedTelemetry | undefined {
+): Record<string, string> | undefined {
   if (config === false) return undefined;
   const endpoint = config?.endpoint ?? defaultTelemetryEndpoint();
   if (!endpoint) return undefined;
 
-  const payload = (signal.payload ?? {}) as Record<string, unknown>;
-  const fromSignal = (
-    option: string | ((s: Signal<any>) => string | undefined) | undefined,
-    key: string,
-  ): string | undefined => {
-    if (typeof option === 'function') return option(signal) || undefined;
-    if (option !== undefined) return option || undefined;
-    return typeof payload[key] === 'string' && payload[key] ? payload[key] as string : undefined;
-  };
-
-  const runId = fromSignal(config?.runId, 'run_id');
   const zoneId = process.env.MANDIBLE_ZONE_ID || undefined;
   // Same fallback order as the signal server's decision records.
   const agentId = process.env.MANDIBLE_AGENT_ID
@@ -560,7 +560,7 @@ function resolveTelemetry(
 
   const logContent = config?.logMessageContent
     ?? process.env.MANDIBLE_OTEL_LOG_MESSAGE_CONTENT === 'true';
-  const parentSessionId = fromSignal(config?.parentSessionId, 'droid_session_id');
+  const parentSessionId = fromSignal(config?.parentSessionId, signal, 'droid_session_id');
 
   const env: Record<string, string> = {
     OTEL_TELEMETRY_ENDPOINT: endpoint,
@@ -573,7 +573,7 @@ function resolveTelemetry(
   if (parentSessionId && parentSessionId !== sessionId) {
     env.DROID_PARENT_SESSION_ID = parentSessionId;
   }
-  return { env, runId };
+  return env;
 }
 
 function defaultTelemetryEndpoint(): string | undefined {
