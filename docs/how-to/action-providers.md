@@ -230,7 +230,7 @@ For BYOK the provider writes a droid `customModels` entry into a settings file p
 
 **Inside a Mandible zone** the default is `byok: 'gateway'`: droid talks to the platform model gateway with the zone's metered key (`OPENAI_BASE_URL` / `OPENAI_API_KEY`), and the model name resolves to the zone's gateway model group exactly as `withLLM` does. Every droid call is metered, and the tenant's provider keys never enter the zone. Pass `byok: false` to use Factory-hosted models instead.
 
-**Egress.** BYOK runs are air-gapped by default (`FACTORY_AIRGAP_ENABLED=1`): droid makes no calls to `api.factory.ai` or `telemetry.factory.ai`, and the model endpoint is its only network destination. Set `airgap: false` to allow them. Self-update is always disabled for colony runs.
+**Egress.** A BYOK run needs no Factory key, but a standard droid build still reports usage to Factory. Set `airgap: true` (`FACTORY_AIRGAP_ENABLED=1`) to stop every call to `api.factory.ai` and `telemetry.factory.ai`, leaving the model endpoint as droid's only network destination. That needs Factory's airgap distribution of droid; a standard build refuses to start with it, so it is off by default. Self-update is always disabled for colony runs.
 
 ### Droid result
 

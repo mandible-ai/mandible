@@ -307,7 +307,8 @@ describe('withDroid', () => {
         maxOutputTokens: 4096,
       }]);
       expect(options.env.MANDIBLE_DROID_BYOK_KEY).toBe('sekrit');
-      expect(options.env.FACTORY_AIRGAP_ENABLED).toBe('1');
+      // Standard droid builds refuse to start in air-gap mode, so it is opt-in.
+      expect(options.env.FACTORY_AIRGAP_ENABLED).toBeUndefined();
     });
 
     it('never writes the endpoint key to disk', async () => {
@@ -360,14 +361,14 @@ describe('withDroid', () => {
       expect(settingsSeen?.content.customModels.map((m: any) => m.model)).toEqual(['other', 'claude-sonnet-5']);
     });
 
-    it('can stay online when airgap is turned off', async () => {
+    it('turns air-gap mode on only when asked', async () => {
       await withDroid({
         prompt: 'x',
-        airgap: false,
+        airgap: true,
         byok: { provider: 'openai', baseUrl: 'https://api.example/v1' },
       })(makeSignal(), makeContext());
 
-      expect(lastSpawn().options.env.FACTORY_AIRGAP_ENABLED).toBeUndefined();
+      expect(lastSpawn().options.env.FACTORY_AIRGAP_ENABLED).toBe('1');
     });
   });
 
@@ -388,7 +389,7 @@ describe('withDroid', () => {
         apiKey: '${MANDIBLE_DROID_BYOK_KEY}',
       });
       expect(options.env.MANDIBLE_DROID_BYOK_KEY).toBe('zone-key');
-      expect(options.env.FACTORY_AIRGAP_ENABLED).toBe('1');
+      expect(options.env.FACTORY_AIRGAP_ENABLED).toBeUndefined();
     });
 
     it('opts out of the gateway with byok: false', async () => {
