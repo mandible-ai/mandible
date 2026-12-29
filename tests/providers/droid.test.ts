@@ -152,7 +152,11 @@ function flag(args: string[], name: string): string | undefined {
   return index >= 0 ? args[index + 1] : undefined;
 }
 
-const GATEWAY_ENV = ['OPENAI_BASE_URL', 'OPENAI_API_KEY', 'MANDIBLE_MODEL_GROUPS', 'FACTORY_API_KEY'];
+const GATEWAY_ENV = [
+  'OPENAI_BASE_URL', 'OPENAI_API_KEY', 'MANDIBLE_MODEL_GROUPS', 'FACTORY_API_KEY',
+  'MANDIBLE_OTEL_ENDPOINT', 'MANDIBLE_OTEL_LOG_MESSAGE_CONTENT', 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
+  'OTEL_RESOURCE_ATTRIBUTES', 'MANDIBLE_ZONE_ID', 'MANDIBLE_AGENT_ID', 'MANDIBLE_SPIFFE_ID',
+];
 
 // ── Tests ───────────────────────────────────────────────────
 
@@ -307,7 +311,8 @@ describe('withDroid', () => {
         maxOutputTokens: 4096,
       }]);
       expect(options.env.MANDIBLE_DROID_BYOK_KEY).toBe('sekrit');
-      expect(options.env.FACTORY_AIRGAP_ENABLED).toBe('1');
+      // Standard droid builds refuse to start in air-gap mode, so it is opt-in.
+      expect(options.env.FACTORY_AIRGAP_ENABLED).toBeUndefined();
     });
 
     it('never writes the endpoint key to disk', async () => {
@@ -360,14 +365,14 @@ describe('withDroid', () => {
       expect(settingsSeen?.content.customModels.map((m: any) => m.model)).toEqual(['other', 'claude-sonnet-5']);
     });
 
-    it('can stay online when airgap is turned off', async () => {
+    it('turns air-gap mode on only when asked', async () => {
       await withDroid({
         prompt: 'x',
-        airgap: false,
+        airgap: true,
         byok: { provider: 'openai', baseUrl: 'https://api.example/v1' },
       })(makeSignal(), makeContext());
 
-      expect(lastSpawn().options.env.FACTORY_AIRGAP_ENABLED).toBeUndefined();
+      expect(lastSpawn().options.env.FACTORY_AIRGAP_ENABLED).toBe('1');
     });
   });
 
@@ -388,7 +393,7 @@ describe('withDroid', () => {
         apiKey: '${MANDIBLE_DROID_BYOK_KEY}',
       });
       expect(options.env.MANDIBLE_DROID_BYOK_KEY).toBe('zone-key');
-      expect(options.env.FACTORY_AIRGAP_ENABLED).toBe('1');
+      expect(options.env.FACTORY_AIRGAP_ENABLED).toBeUndefined();
     });
 
     it('opts out of the gateway with byok: false', async () => {
@@ -541,6 +546,124 @@ describe('withDroid', () => {
       expect(ctx.deposits[0].type).toBe('droid:ran');
       expect(ctx.deposits[0].payload.text).toBe('Looks fine.');
       expect(ctx.deposits[0].options.ttl).toBe(60_000);
+    });
+  });
+
+  describe('telemetry correlation (ADR-023)', () => {
+    const SANDBOX_TRACES = 'http://agent-collector.kohn0s-observability.svc.cluster.local:4318/v1/traces';
+    const SPIFFE = 'spiffe://mandible.cloud/account/acct_1/project/proj_ab12/zone/zone_cd34';
+
+    function inSandbox() {
+      process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = SANDBOX_TRACES;
+      process.env.OTEL_RESOURCE_ATTRIBUTES = 'k8s.pod.name=zone-cd34,k8s.namespace.name=mandible-proj-ab12,k8s.pod.uid=u1';
+      process.env.MANDIBLE_ZONE_ID = 'zone_cd34';
+      process.env.MANDIBLE_SPIFFE_ID = SPIFFE;
+    }
+
+    it('sets no telemetry when no collector resolves, and still echoes the run and session on deposits', async () => {
+      const ctx = makeContext();
+      await withDroid({ prompt: 'x', output: (r: any) => ({ type: 'done', payload: { text: r.text } }) })(
+        makeSignal({ payload: { run_id: 'run-7' } as any }), ctx);
+
+      const env = lastSpawn().options.env;
+      expect(env.OTEL_TELEMETRY_ENDPOINT).toBeUndefined();
+      expect(env.OTEL_TELEMETRY_FORMAT).toBeUndefined();
+      expect(ctx.deposits[0].payload).toEqual({ text: 'Looks fine.', run_id: 'run-7', droid_session_id: 'sess_abc' });
+    });
+
+    it('in an agent sandbox, exports GenAI telemetry to the sandbox collector with the contract keys', async () => {
+      inSandbox();
+      await withDroid({ prompt: 'x' })(makeSignal({ payload: { run_id: 'run-7' } as any }), makeContext());
+
+      const env = lastSpawn().options.env;
+      expect(env.OTEL_TELEMETRY_ENDPOINT).toBe('http://agent-collector.kohn0s-observability.svc.cluster.local:4318');
+      expect(env.OTEL_TELEMETRY_FORMAT).toBe('genai');
+      expect(env.OTEL_LOG_MESSAGE_CONTENT).toBe('false');
+      expect(env.OTEL_METRIC_EXPORT_INTERVAL).toBe('15000');
+      // The platform's pod identity is kept, ahead of the run's own keys.
+      expect(env.OTEL_RESOURCE_ATTRIBUTES).toBe(
+        'k8s.pod.name=zone-cd34,k8s.namespace.name=mandible-proj-ab12,k8s.pod.uid=u1,' +
+        `mandible.run_id=run-7,mandible.agent_id=${SPIFFE},mandible.zone_id=zone_cd34,` +
+        'mandible.colony=test-colony,mandible.mode=exec');
+      expect(env.DROID_PARENT_SESSION_ID).toBeUndefined();
+    });
+
+    it('echoes the droid session and run on deposits so decision records can join', async () => {
+      inSandbox();
+      const ctx = makeContext();
+      await withDroid({ prompt: 'x' })(makeSignal({ payload: { run_id: 'run-7' } as any }), ctx);
+
+      expect(ctx.deposits[0].payload).toMatchObject({ droid_session_id: 'sess_abc', run_id: 'run-7', text: 'Looks fine.' });
+    });
+
+    it("keeps a mapped payload's own run_id and droid_session_id", async () => {
+      inSandbox();
+      const ctx = makeContext();
+      await withDroid({
+        prompt: 'x',
+        output: () => [
+          { type: 'shield:proposed', payload: { run_id: 'run-other' } },
+          { type: 'shield:note', payload: { droid_session_id: 'sess_mine' } },
+        ],
+      })(makeSignal({ payload: { run_id: 'run-7' } as any }), ctx);
+
+      expect(ctx.deposits[0].payload).toEqual({ run_id: 'run-other', droid_session_id: 'sess_abc' });
+      expect(ctx.deposits[1].payload).toEqual({ run_id: 'run-7', droid_session_id: 'sess_mine' });
+    });
+
+    it("passes the trigger's droid session as the parent, except when resuming that session", async () => {
+      inSandbox();
+      await withDroid({ prompt: 'x' })(makeSignal({ payload: { run_id: 'r', droid_session_id: 'sess_parent' } as any }), makeContext());
+      expect(lastSpawn().options.env.DROID_PARENT_SESSION_ID).toBe('sess_parent');
+
+      await withDroid({ prompt: 'x', sessionId: 'sess_parent' })(
+        makeSignal({ payload: { run_id: 'r', droid_session_id: 'sess_parent' } as any }), makeContext());
+      expect(lastSpawn().options.env.DROID_PARENT_SESSION_ID).toBeUndefined();
+    });
+
+    it('takes explicit settings and replaces inherited mandible.* pairs', async () => {
+      process.env.MANDIBLE_OTEL_ENDPOINT = 'http://ignored:4318';
+      process.env.OTEL_RESOURCE_ATTRIBUTES = 'team=x,mandible.run_id=stale';
+      process.env.MANDIBLE_AGENT_ID = 'agent-1';
+      await withDroid({
+        prompt: 'x',
+        telemetry: {
+          endpoint: 'http://collector:4318',
+          logMessageContent: true,
+          metricExportIntervalMs: 60_000,
+          runId: (s) => `run,${(s.payload as any).pr}`,
+          parentSessionId: 'sess_p',
+        },
+      })(makeSignal(), makeContext());
+
+      const env = lastSpawn().options.env;
+      expect(env.OTEL_TELEMETRY_ENDPOINT).toBe('http://collector:4318');
+      expect(env.OTEL_LOG_MESSAGE_CONTENT).toBe('true');
+      expect(env.OTEL_METRIC_EXPORT_INTERVAL).toBe('60000');
+      expect(env.OTEL_RESOURCE_ATTRIBUTES).toBe(
+        'team=x,mandible.run_id=run%2C42,mandible.agent_id=agent-1,mandible.colony=test-colony,mandible.mode=exec');
+      expect(env.DROID_PARENT_SESSION_ID).toBe('sess_p');
+    });
+
+    it('prefers MANDIBLE_OTEL_ENDPOINT and turns content on from MANDIBLE_OTEL_LOG_MESSAGE_CONTENT', async () => {
+      inSandbox();
+      process.env.MANDIBLE_OTEL_ENDPOINT = 'http://demo-collector:4318';
+      process.env.MANDIBLE_OTEL_LOG_MESSAGE_CONTENT = 'true';
+      await withDroid({ prompt: 'x' })(makeSignal(), makeContext());
+
+      const env = lastSpawn().options.env;
+      expect(env.OTEL_TELEMETRY_ENDPOINT).toBe('http://demo-collector:4318');
+      expect(env.OTEL_LOG_MESSAGE_CONTENT).toBe('true');
+      expect(env.OTEL_RESOURCE_ATTRIBUTES).not.toContain('mandible.run_id');
+    });
+
+    it('exports nothing with telemetry: false, even in a sandbox, and still echoes on deposits', async () => {
+      inSandbox();
+      const ctx = makeContext();
+      await withDroid({ prompt: 'x', telemetry: false })(makeSignal({ payload: { run_id: 'run-7' } as any }), ctx);
+
+      expect(lastSpawn().options.env.OTEL_TELEMETRY_ENDPOINT).toBeUndefined();
+      expect(ctx.deposits[0].payload).toMatchObject({ run_id: 'run-7', droid_session_id: 'sess_abc' });
     });
   });
 });

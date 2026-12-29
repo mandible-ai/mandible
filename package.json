@@ -1,6 +1,6 @@
 {
   "name": "@mandible-ai/mandible",
-  "version": "0.8.0",
+  "version": "0.8.3",
   "description": "The open-source SDK for Mandible, the platform for governed agent systems. Compose the coding agents you already use into colonies that coordinate through a shared environment.",
   "type": "module",
   "main": "dist/src/index.js",
